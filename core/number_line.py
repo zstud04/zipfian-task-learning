@@ -66,8 +66,19 @@ class NumberLine:
         self.item_probs = [w / total for w in self.item_weights]
 
     def add_new_item_token(
-        self, names: str | Sequence[str], ranks: Sequence[int] | None = None
+        self,
+        names: str | Sequence[str],
+        ranks: Sequence[int] | None = None,
+        positions: Sequence[int] | None = None,
     ) -> list[str]:
+        """Add new items to the number line.
+
+        ``positions`` is where each item sits on the line (its ordinal place in
+        ``self.items``); ``ranks`` is its Zipf frequency rank. The two are
+        independent: an item can be the most frequent while sitting anywhere on
+        the line. ``positions=None`` appends to the right end, ``ranks=None``
+        makes the item the rarest.
+        """
         new = [names] if isinstance(names, str) else list(names)
         if not new:
             return []
@@ -81,12 +92,20 @@ class NumberLine:
 
         if ranks is not None and len(ranks) != len(new):
             raise ValueError(f"expected {len(new)} ranks, got {len(ranks)}")
+        if positions is not None and len(positions) != len(new):
+            raise ValueError(f"expected {len(new)} positions, got {len(positions)}")
 
         for i, name in enumerate(new):
-            pos = self.d
-            self.items.append(name)
-            self.position[name] = pos
+            pos = self.d if positions is None else positions[i]
+            if not 0 <= pos <= self.d:
+                raise ValueError(f"position {pos} is outside [0, {self.d}]")
+
+            # everything at or past `pos` shifts one step right on the line
+            self.items.insert(pos, name)
+            self.position = {n: j for j, n in enumerate(self.items)}
+            self.rank_order = [q + 1 if q >= pos else q for q in self.rank_order]
             self.d += 1
+
             rank = len(self.rank_order) if ranks is None else ranks[i]
             if not 0 <= rank <= len(self.rank_order):
                 raise ValueError(f"rank {rank} is outside [0, {len(self.rank_order)}]")

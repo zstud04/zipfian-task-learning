@@ -1,0 +1,93 @@
+# --- Representational error of the new item, probed across the first 7 alphas ---
+# Re-runs each loop iteration (same line seed k, same insertion position from
+# `new_positions`), fits a linear position probe on the OLD items' unembeddings, and
+# measures how far the new item's projection sits from where its true position says
+# it should be -- in number-line units.
+import numpy as np
+import torch
+import matplotlib.pyplot as plt
+from scipy.stats import spearmanr
+from core.number_line import NumberLine
+from core.toy_transformer import ToyTransformer
+
+ALPHAS = alphas[:7]
+RIDGE = 1.0      # 100 items in 128 dims is underdetermined; ridge keeps the probe honest
+
+
+def fit_probe(X, y, ridge=RIDGE):
+    """Least-squares direction mapping unembedding -> number-line position."""
+    mu, ymu = X.mean(0), y.mean()
+    Xc = X - mu
+    A = Xc.T @ Xc + ridge * np.eye(Xc.shape[1])
+    w = np.linalg.solve(A, Xc.T @ (y - ymu))
+    return mu, ymu, w
+
+
+def predict(X, probe):
+    mu, ymu, w = probe
+    return (X - mu) @ w + ymu
+
+
+probe_results = {}
+for alpha in ALPHAS:
+    k = alphas.index(alpha)
+    positions = new_positions[alpha]
+
+    line = NumberLine(d=D_TASK, alpha=alpha, distinct_operands=True, seed=k)
+    line.add_operator_token("RIGHT_OF", right_of, arity=2)
+
+    torch.manual_seed(model_seed)
+    model = ToyTransformer("qwen2", d_model=128, n_layers=3, n_heads=4, n_ctx=64)
+    torch.manual_seed(model_seed)
+    model.reset()
+    model.add_task("numberline", tokens=line.vocab, alpha=alpha)
+
+    eval_data = model.get_eval_set(line, n_eval)
+    line.reset_counts()
+    model.fit(line.training_instances(n_train), epochs=epochs, batch_size=batch_size, lr=lr)
+    base_acc = model.accuracy(eval_data)
+
+    old_items = list(line.items)
+    new_items = line.add_new_item_token(
+        [f"new{i}" for i in range(n_new_items)],
+        ranks=list(range(n_new_items)),
+        positions=positions,
+    )
+    model.add_tokens(new_items)
+
+    new_seqs = []
+    while len(new_seqs) < n_new_train:
+        seq = line.make_instance("RIGHT_OF", distinct=True)
+        if seq[1] in new_items or seq[2] in new_items:
+            new_seqs.append(seq)
+    model.fit(new_seqs, epochs=new_epochs, batch_size=batch_size, lr=lr)
+
+    # --- probe the unembeddings: fit on all old items, new item never seen by the fit ---
+    U_w = model.model.get_output_embeddings().weight.detach().float().cpu().numpy()
+    X = U_w[[model.get_pos_from_token(t) for t in old_items]]
+    y = np.array([line.position[t] for t in old_items], dtype=float)
+    X_new = U_w[[model.get_pos_from_token(t) for t in new_items]]
+    y_new = np.array([line.position[t] for t in new_items], dtype=float)
+
+    probe = fit_probe(X, y)
+    new_err = np.abs(predict(X_new, probe) - y_new)
+
+    r = spearmanr(predict(X, probe), y).statistic
+    probe_results[alpha] = dict(base_acc=base_acc, r=r,
+                                new_err=float(new_err.mean()), positions=positions)
+    print(f"alpha {alpha:<4} | base acc {base_acc:.3f} | probe r {r:+.3f} "
+          f"| new item at {positions} | error {new_err.mean():5.1f} positions")
+
+# --- plot ---
+xs = list(probe_results)
+new_e = [probe_results[a]["new_err"] for a in xs]
+
+fig, ax = plt.subplots(figsize=(6, 4))
+ax.plot(xs, new_e, color="#eb6834", lw=2, marker="o", ms=6)
+ax.set_xlabel("zipf alpha")
+ax.set_ylabel("new item probe error (positions)")
+ax.set_ylim(bottom=0)
+for side in ("top", "right"):
+    ax.spines[side].set_visible(False)
+fig.tight_layout()
+plt.show()

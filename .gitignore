@@ -59,6 +59,7 @@ tmp/
 temp/
 *.tmp
 *.swp
+nb/temp.txt
 *.swo
 
 model_data/

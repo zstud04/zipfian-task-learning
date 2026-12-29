@@ -12,8 +12,6 @@ from core.number_line import NumberLine
 from core.operators import OPERATORS, PHASES
 from core.toy_transformer import ToyTransformer
 
-DEFAULT_ALPHAS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
-
 
 def resolve_phases(operators, phases):
     operators = list(operators)
@@ -38,22 +36,19 @@ def resolve_phases(operators, phases):
     return train_ops, finetune_ops
 
 
-def resolve_new_positions(alphas, d_task, n_new_items, positions, seed):
-    if positions is not None:
-        positions = list(positions)
-        if len(positions) != n_new_items:
-            raise ValueError(
-                f"got {len(positions)} new positions for {n_new_items} new items; "
-                "pass one position per new item"
-            )
-        bad = [q for q in positions if not 0 <= q <= d_task]
-        if bad:
-            raise ValueError(f"new positions {bad} are outside [0, {d_task}]")
-        return {alpha: sorted(positions) for alpha in alphas}
-    rng = random.Random(seed)
-    return {
-        alpha: sorted(rng.sample(range(5, d_task - 5), n_new_items)) for alpha in alphas
-    }
+def resolve_new_positions(d_task, n_new_items, positions, seed):
+    if positions is None:
+        return sorted(random.Random(seed).sample(range(5, d_task - 5), n_new_items))
+    positions = list(positions)
+    if len(positions) != n_new_items:
+        raise ValueError(
+            f"got {len(positions)} new positions for {n_new_items} new items; "
+            "pass one position per new item"
+        )
+    bad = [q for q in positions if not 0 <= q <= d_task]
+    if bad:
+        raise ValueError(f"new positions {bad} are outside [0, {d_task}]")
+    return sorted(positions)
 
 
 def build_line(d_task, alpha, seed, operators):
@@ -234,14 +229,15 @@ def stream_fit(model, batches, lr, verbose=False):
 
 def train_toy_model(
     d_task=100,
+    alpha=1.0,
     n_train=40000,
     batch_size=64,
     lr=3e-4,
     n_eval=2000,
     model_seed=0,
+    line_seed=0,
     n_new_items=1,
     n_fine_tune=5,
-    alphas=DEFAULT_ALPHAS,
     operators=("RIGHT_OF",),
     operator_phases=None,
     d_model=128,
@@ -257,11 +253,9 @@ def train_toy_model(
 ):
     operators = list(operators)
     train_ops, finetune_ops = resolve_phases(operators, operator_phases)
-    alphas = list(alphas)
     tune_ops = finetune_ops or train_ops
-
-    new_positions = resolve_new_positions(
-        alphas, d_task, n_new_items, new_item_positions, position_seed
+    positions = resolve_new_positions(
+        d_task, n_new_items, new_item_positions, position_seed
     )
 
     out_dir = Path(output_dir)
@@ -272,132 +266,121 @@ def train_toy_model(
         "qwen2", d_model=d_model, n_layers=n_layers, n_heads=n_heads, n_ctx=n_ctx
     )
 
-    results = {}
+    line = build_line(d_task, alpha, line_seed, operators)
+    model.add_task("numberline", tokens=line.vocab, alpha=alpha)
+
+    eval_data = eval_set(line, train_ops, n_eval, eval_seed)
+
+    line.reset_counts()
+    stream_fit(
+        model,
+        stream_batches(line, train_ops, n_train, batch_size, random.Random(line_seed)),
+        lr,
+    )
+    base_acc = accuracy_mixed(model, eval_data)
+    base_scores = per_item_scores(model, line, eval_data)
+    train_counts = {t: line.token_counts[t] for t in line.items}
+    frequencies = {t: line.item_frequency(t) for t in line.items}
+    seen = sum(1 for t in line.items if line.token_counts[t] > 0)
+
+    old_items = list(line.items)
+    old_weights = [line.item_frequency(t) for t in old_items]
+    new_items = line.add_new_item_token(
+        [f"new{i}" for i in range(n_new_items)],
+        ranks=list(range(n_new_items)),
+        positions=positions,
+    )
+    model.add_tokens(new_items)
+
+    new_eval = new_item_eval(line, tune_ops, new_items, old_items, n_eval, eval_seed)
+    held_out_eval = (
+        eval_set(line, finetune_ops, n_eval, eval_seed) if finetune_ops else None
+    )
+
+    before = accuracy_mixed(model, new_eval)
+    held_before = (
+        accuracy_mixed(model, held_out_eval) if held_out_eval is not None else None
+    )
+    stream_fit(
+        model,
+        novel_batches(
+            line,
+            tune_ops,
+            new_items,
+            old_items,
+            old_weights,
+            n_fine_tune,
+            batch_size,
+            random.Random(position_seed + line_seed),
+        ),
+        lr,
+    )
+    after = accuracy_mixed(model, new_eval)
+    held_after = (
+        accuracy_mixed(model, held_out_eval) if held_out_eval is not None else None
+    )
+    retention = accuracy_mixed(model, eval_data)
+    retention_scores = per_item_scores(model, line, eval_data)
+    new_scores = per_item_scores(model, line, new_eval)
+    held_scores = (
+        per_item_scores(model, line, held_out_eval) if held_out_eval is not None else {}
+    )
+
     item_rows = []
-    for k, alpha in enumerate(alphas):
-        line = build_line(d_task, alpha, k, operators)
-
-        torch.manual_seed(model_seed)
-        model.reset()
-        model.add_task("numberline", tokens=line.vocab, alpha=alpha)
-
-        eval_data = eval_set(line, train_ops, n_eval, eval_seed)
-
-        line.reset_counts()
-        stream_fit(
-            model,
-            stream_batches(line, train_ops, n_train, batch_size, random.Random(k)),
-            lr,
+    for token in old_items + list(new_items):
+        base_a, base_n = score_or_blank(base_scores, token)
+        ret_a, ret_n = score_or_blank(retention_scores, token)
+        new_a, new_n = score_or_blank(new_scores, token)
+        held_a, held_n = score_or_blank(held_scores, token)
+        item_rows.append(
+            {
+                "alpha": alpha,
+                "item": token,
+                "position": line.position[token],
+                "is_new": int(token in new_items),
+                "train_count": train_counts.get(token, 0),
+                "item_frequency": frequencies.get(token, ""),
+                "base_acc": base_a,
+                "base_n": base_n,
+                "retention_acc": ret_a,
+                "retention_n": ret_n,
+                "new_item_acc": new_a,
+                "new_item_n": new_n,
+                "held_out_acc": held_a,
+                "held_out_n": held_n,
+            }
         )
-        base_acc = accuracy_mixed(model, eval_data)
-        base_scores = per_item_scores(model, line, eval_data)
-        train_counts = {t: line.token_counts[t] for t in line.items}
-        frequencies = {t: line.item_frequency(t) for t in line.items}
-        seen = sum(1 for t in line.items if line.token_counts[t] > 0)
-
-        positions = new_positions[alpha]
-        old_items = list(line.items)
-        old_weights = [line.item_frequency(t) for t in old_items]
-        new_items = line.add_new_item_token(
-            [f"new{i}" for i in range(n_new_items)],
-            ranks=list(range(n_new_items)),
-            positions=positions,
-        )
-        model.add_tokens(new_items)
-
-        new_eval = new_item_eval(
-            line, tune_ops, new_items, old_items, n_eval, eval_seed
-        )
-        held_out_eval = (
-            eval_set(line, finetune_ops, n_eval, eval_seed) if finetune_ops else None
-        )
-
-        before = accuracy_mixed(model, new_eval)
-        held_before = (
-            accuracy_mixed(model, held_out_eval) if held_out_eval is not None else None
-        )
-        stream_fit(
-            model,
-            novel_batches(
-                line,
-                tune_ops,
-                new_items,
-                old_items,
-                old_weights,
-                n_fine_tune,
-                batch_size,
-                random.Random(position_seed + k),
-            ),
-            lr,
-        )
-        after = accuracy_mixed(model, new_eval)
-        held_after = (
-            accuracy_mixed(model, held_out_eval) if held_out_eval is not None else None
-        )
-        retention = accuracy_mixed(model, eval_data)
-        retention_scores = per_item_scores(model, line, eval_data)
-        new_scores = per_item_scores(model, line, new_eval)
-        held_scores = (
-            per_item_scores(model, line, held_out_eval)
-            if held_out_eval is not None
-            else {}
-        )
-
-        for token in old_items + list(new_items):
-            base_a, base_n = score_or_blank(base_scores, token)
-            ret_a, ret_n = score_or_blank(retention_scores, token)
-            new_a, new_n = score_or_blank(new_scores, token)
-            held_a, held_n = score_or_blank(held_scores, token)
-            item_rows.append(
-                {
-                    "alpha": alpha,
-                    "item": token,
-                    "position": line.position[token],
-                    "is_new": int(token in new_items),
-                    "train_count": train_counts.get(token, 0),
-                    "item_frequency": frequencies.get(token, ""),
-                    "base_acc": base_a,
-                    "base_n": base_n,
-                    "retention_acc": ret_a,
-                    "retention_n": ret_n,
-                    "new_item_acc": new_a,
-                    "new_item_n": new_n,
-                    "held_out_acc": held_a,
-                    "held_out_n": held_n,
-                }
-            )
-
-        if save_weights:
-            torch.save(model.state_dict(), out_dir / f"weights_alpha{alpha}.pt")
-
-        results[alpha] = {
-            "base_acc": base_acc,
-            "seen": seen,
-            "positions": positions,
-            "before": before,
-            "after": after,
-            "retention": retention,
-            "held_out_before": held_before,
-            "held_out_after": held_after,
-            "train_operators": train_ops,
-            "finetune_operators": finetune_ops,
-        }
-        if verbose:
-            msg = (
-                f"alpha {alpha:<4} | base accuracy: {base_acc:.3f} "
-                f"|  % items seen {seen}/{d_task} | new item at {positions} "
-                f"| novel token accuracy: {before:.3f} -> {after:.3f}"
-            )
-            if finetune_ops:
-                msg += (
-                    f" | held out {','.join(finetune_ops)}: "
-                    f"{held_before:.3f} -> {held_after:.3f}"
-                )
-            print(msg)
 
     csv_path = out_dir / "per_item_scores.csv"
     write_item_csv(csv_path, item_rows)
+    if save_weights:
+        torch.save(model.state_dict(), out_dir / "weights.pt")
+
+    results = {
+        "alpha": alpha,
+        "base_acc": base_acc,
+        "seen": seen,
+        "positions": positions,
+        "before": before,
+        "after": after,
+        "retention": retention,
+        "held_out_before": held_before,
+        "held_out_after": held_after,
+        "train_operators": train_ops,
+        "finetune_operators": finetune_ops,
+    }
     if verbose:
+        msg = (
+            f"alpha {alpha:<4} | base accuracy: {base_acc:.3f} "
+            f"|  % items seen {seen}/{d_task} | new item at {positions} "
+            f"| novel token accuracy: {before:.3f} -> {after:.3f}"
+        )
+        if finetune_ops:
+            msg += (
+                f" | held out {','.join(finetune_ops)}: "
+                f"{held_before:.3f} -> {held_after:.3f}"
+            )
+        print(msg)
         print(f"wrote {len(item_rows)} item rows to {csv_path}")
 
     return results
@@ -414,9 +397,10 @@ def main(argv=None):
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--n-eval", type=int, default=2000)
     p.add_argument("--model-seed", type=int, default=0)
+    p.add_argument("--line-seed", type=int, default=0)
     p.add_argument("--n-new-items", type=int, default=1)
     p.add_argument("--n-fine-tune", type=int, default=5)
-    p.add_argument("--alphas", type=float, nargs="+", default=list(DEFAULT_ALPHAS))
+    p.add_argument("--alpha", type=float, default=1.0)
     p.add_argument(
         "--operators", nargs="+", choices=sorted(OPERATORS), default=["RIGHT_OF"]
     )
